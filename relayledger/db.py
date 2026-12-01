@@ -60,37 +60,40 @@ class Ledger:
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive")
         with self.connect() as conn:
-            # One candidate per transaction keeps expiry cleanup bounded. Crash
-            # at the last lease consumes the last attempt, so it finishes dead.
-            row = conn.execute(
-                """SELECT id,payload,state,fence,attempts,max_attempts
-                   FROM deliveries WHERE state IN ('ready','leased')
-                       AND available_at <= statement_timestamp()
-                   ORDER BY available_at,id LIMIT 1 FOR UPDATE SKIP LOCKED"""
-            ).fetchone()
-            if row is None:
-                return None
-            id_ = row["id"]
-            if row["state"] == "leased":
-                self._close_attempt(conn, id_, row["fence"], "lease_expired")
-            if row["attempts"] >= row["max_attempts"]:
+            # Drain a bounded prefix of exhausted leases before returning idle.
+            # Otherwise a backlog of final-attempt crashes makes each cleanup
+            # look idle and forces the worker to sleep before useful work.
+            for _ in range(32):
+                row = conn.execute(
+                    """SELECT id,payload,state,fence,attempts,max_attempts
+                       FROM deliveries WHERE state IN ('ready','leased')
+                           AND available_at <= statement_timestamp()
+                       ORDER BY available_at,id LIMIT 1 FOR UPDATE SKIP LOCKED"""
+                ).fetchone()
+                if row is None:
+                    return None
+                id_ = row["id"]
+                if row["state"] == "leased":
+                    self._close_attempt(conn, id_, row["fence"], "lease_expired")
+                if row["attempts"] >= row["max_attempts"]:
+                    conn.execute(
+                        """UPDATE deliveries SET state='dead',finished_at=clock_timestamp(),
+                           last_outcome='lease_expired' WHERE id=%s""", (id_,)
+                    )
+                    continue
                 conn.execute(
-                    """UPDATE deliveries SET state='dead',finished_at=clock_timestamp(),
-                       last_outcome='lease_expired' WHERE id=%s""", (id_,)
+                    """UPDATE deliveries SET state='leased',attempts=attempts+1,
+                       fence=fence+1,available_at=clock_timestamp() + %s * interval '1 second'
+                       WHERE id=%s""", (lease_seconds, id_)
                 )
-                return None
-            conn.execute(
-                """UPDATE deliveries SET state='leased',attempts=attempts+1,
-                   fence=fence+1,available_at=clock_timestamp() + %s * interval '1 second'
-                   WHERE id=%s""", (lease_seconds, id_)
-            )
-            row["attempts"] += 1
-            row["fence"] += 1
-            conn.execute(
-                "INSERT INTO delivery_attempts (delivery_id,fence) VALUES (%s,%s)",
-                (id_, row["fence"]),
-            )
-            return row
+                row["attempts"] += 1
+                row["fence"] += 1
+                conn.execute(
+                    "INSERT INTO delivery_attempts (delivery_id,fence) VALUES (%s,%s)",
+                    (id_, row["fence"]),
+                )
+                return row
+            return None
 
     @staticmethod
     def _close_attempt(conn, delivery_id, fence, outcome):

@@ -132,6 +132,26 @@ def test_worker_lost_on_last_attempt_enters_dead_letter(ledger):
     assert outcomes(ledger, r["id"]) == ["lease_expired"]
 
 
+def test_expired_final_attempts_do_not_hide_due_delivery_from_worker(ledger):
+    expired = [ledger.enqueue(f"crashed-{i}", {}, max_attempts=1)[0]["id"] for i in range(3)]
+    assert {ledger.claim(30)["id"] for _ in expired} == set(expired)
+    # Expire only after claiming all three so claims cannot see the cleanup.
+    for delivery_id in expired:
+        expire(ledger, delivery_id)
+    ready, _ = ledger.enqueue("ready", {"event": "next"})
+
+    def receiver_response(request):
+        assert request.headers["X-Relay-ID"] == str(ready["id"])
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(receiver_response)) as mock:
+        assert deliver_one(ledger, mock, "http://receiver/events", SECRET, 15)
+    assert ledger.get(ready["id"])["state"] == "delivered"
+    for delivery_id in expired:
+        assert ledger.get(delivery_id)["state"] == "dead"
+        assert outcomes(ledger, delivery_id) == ["lease_expired"]
+
+
 def test_permanent_client_error_dead_letters_without_retry(ledger):
     r, _ = ledger.enqueue("bad", {}, max_attempts=5)
     with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(400))) as mock:
